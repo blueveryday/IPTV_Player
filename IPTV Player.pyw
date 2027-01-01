@@ -2184,6 +2184,7 @@ class IPTVApp(tk.Tk):
 
         self.player = None
         self._mpv_lock = threading.Lock()
+        self._mpv_cache_pending = False
 
         self.fullscreen = False
 
@@ -2268,22 +2269,25 @@ class IPTVApp(tk.Tk):
         self.after(400, self._start_epg_color_load)
 
     def _mpv_call(self, fn, *args, done=None):
-        with self._mpv_lock:
-            if self.player is None:
-                return
-            try:
-                r = fn(*args)
-                err = None
-            except Exception as e:
-                r = None
-                err = e
-        if done is not None:
-            if getattr(self, "_closing", False):
-                return
-            try:
-                self.after(0, lambda: done(r, err))
-            except Exception:
-                pass
+        # python-mpv calls can block while mpv is opening a network stream.
+        # Never run them on Tk's event thread: doing so freezes the whole UI.
+        def worker():
+            with self._mpv_lock:
+                if self.player is None:
+                    return
+                try:
+                    result = fn(*args)
+                    error = None
+                except Exception as exc:
+                    result = None
+                    error = exc
+            if done is not None and not getattr(self, "_closing", False):
+                try:
+                    self.after(0, lambda: done(result, error))
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _mpv_refresh_cache(self):
         p = self.player
@@ -4735,7 +4739,13 @@ class IPTVApp(tk.Tk):
         self._progress_after_id = None
         try:
             if self.player is not None:
-                self._mpv_refresh_cache()
+                if not self._mpv_cache_pending:
+                    self._mpv_cache_pending = True
+
+                    def cache_done(_result, _error):
+                        self._mpv_cache_pending = False
+
+                    self._mpv_call(self._mpv_refresh_cache, done=cache_done)
         except Exception:
             pass
 
